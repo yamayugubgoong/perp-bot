@@ -1,0 +1,45 @@
+"""Settings from environment variables (.env via docker compose)."""
+import os
+from dataclasses import dataclass
+
+
+def _int(name: str, default: int) -> int:
+    v = os.getenv(name, "").strip()
+    return int(v) if v else default
+
+
+def _float(name: str, default: float) -> float:
+    v = os.getenv(name, "").strip()
+    return float(v) if v else default
+
+
+@dataclass(frozen=True)
+class Settings:
+    telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    # the only chat the bot talks to and takes button presses / commands from
+    telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+    scan_seconds: int = _int("SCAN_SECONDS", 60)
+    top_n: int = _int("TOP_N", 10)
+    funding_max: float = _float("FUNDING_MAX", -0.005)          # -0.5% per funding period
+    funding_intervals: str = os.getenv("FUNDING_INTERVALS", "1,4")  # hours
+    rsi_min: float = _float("RSI_MIN", 90)
+    # an exit is reported after this many scans in a row without passing (stops flapping)
+    exit_confirm_scans: int = _int("EXIT_CONFIRM_SCANS", 2)
+    # a coin that passes again within this many minutes of its last alert is not re-alerted
+    realert_cooldown_min: int = _int("REALERT_COOLDOWN_MIN", 30)
+    mute_hours: str = os.getenv("MUTE_HOURS", "1,4,24")
+
+    tz: str = os.getenv("TZ", "Asia/Bangkok")
+    db_path: str = os.getenv("DB_PATH", "/data/perp-bot.db")
+
+    @property
+    def allowed_intervals(self) -> set[int]:
+        return {int(x) for x in self.funding_intervals.split(",") if x.strip()}
+
+    @property
+    def mute_options(self) -> list[int]:
+        return [int(x) for x in self.mute_hours.split(",") if x.strip()]
+
+
+settings = Settings()
