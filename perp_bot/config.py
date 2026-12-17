@@ -20,6 +20,8 @@ class Settings:
     telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
     scan_seconds: int = _int("SCAN_SECONDS", 60)
+    # FUNDING_MAX / FUNDING_INTERVALS / RSI_MIN / TOP_N only seed rule set #1 on the very first start;
+    # after that, rule sets are edited from Telegram (/rules, /set) or the harness web
     top_n: int = _int("TOP_N", 10)
     funding_max: float = _float("FUNDING_MAX", -0.005)          # -0.5% per funding period
     funding_intervals: str = os.getenv("FUNDING_INTERVALS", "1,4")  # hours
@@ -29,6 +31,10 @@ class Settings:
     # a coin that passes again within this many minutes of its last alert is not re-alerted
     realert_cooldown_min: int = _int("REALERT_COOLDOWN_MIN", 30)
     mute_hours: str = os.getenv("MUTE_HOURS", "1,4,24")
+
+    # internal API for the harness web (off when empty); reachable only on the private Docker network
+    api_token: str = os.getenv("API_TOKEN", "").strip()
+    api_port: int = _int("API_PORT", 8080)
 
     tz: str = os.getenv("TZ", "Asia/Bangkok")
     db_path: str = os.getenv("DB_PATH", "/data/perp-bot.db")

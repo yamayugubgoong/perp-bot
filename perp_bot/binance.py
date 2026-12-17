@@ -1,14 +1,16 @@
 """Binance USDT-M futures public market data (no API key) + the screener.
 
-A symbol passes when, among the top N 24h gainers of USDT-margined PERPETUAL contracts (spot ignored):
-  funding rate ≤ FUNDING_MAX on a contract whose funding interval is in FUNDING_INTERVALS, AND
-  RSI(14) on 5-minute candles ≥ RSI_MIN (Wilder smoothing like TradingView, forming candle included).
+Each rule picks its universe (top N gainers / losers / by 24h volume among USDT-margined PERPETUAL contracts,
+optionally with a minimum 24h volume) and then requires every condition it has switched on:
+funding rate vs a threshold (optionally only on given funding intervals), RSI(14) on a chosen timeframe
+(Wilder smoothing like TradingView, forming candle included), and % change of open interest over a window.
 """
 import time
 
 import requests
 
-from .config import settings
+from .rules import OI_WINDOWS
+
 
 BASE = "https://fapi.binance.com"
 
@@ -41,6 +43,9 @@ class BinanceAPI:
     def klines(self, symbol: str, interval: str = "5m", limit: int = 200):
         return self._get("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
 
+    def open_interest_hist(self, symbol: str, period: str = "5m", limit: int = 13):
+        return self._get("/futures/data/openInterestHist", {"symbol": symbol, "period": period, "limit": limit})
+
 
 def rsi_wilder(closes: list[float], period: int = 14) -> float | None:
     if len(closes) < period + 1:
@@ -60,7 +65,18 @@ def rsi_wilder(closes: list[float], period: int = 14) -> float | None:
     return 100 - 100 / (1 + avg_g / avg_l)
 
 
+OI_PERIOD = "5m"
+
+
+def _cmp(x: float | None, op: str, v: float) -> bool:
+    if x is None:
+        return False
+    return x <= v if op == "<=" else x >= v
+
+
 class Screener:
+    """Runs every enabled rule against one shared snapshot of the market (one fetch per scan)."""
+
     def __init__(self, api=None):
         self.api = api or BinanceAPI()
         self._symbols: set[str] | None = None
@@ -84,35 +100,78 @@ class Screener:
             self._intervals_at = time.time()
         return self._intervals
 
-    def scan(self) -> tuple[list[dict], dict[str, dict]]:
-        """Returns (top-N rows with pass marks, {symbol: {price, change_pct}} for every perpetual)."""
+    def scan(self, rules: list[dict]) -> tuple[dict[int, list[dict]], dict[str, dict]]:
+        """rules = [{"id", ...rule}] (enabled ones). Returns ({rule_id: rows}, {symbol: {price, change_pct}})."""
         perps = self.perpetual_usdt()
         tickers = [t for t in self.api.tickers_24h() if t.get("symbol") in perps]
         everyone = {t["symbol"]: {"price": float(t.get("lastPrice") or 0),
-                                  "change_pct": float(t.get("priceChangePercent") or 0)} for t in tickers}
-        tickers.sort(key=lambda t: float(t.get("priceChangePercent") or 0), reverse=True)
-        top = tickers[: settings.top_n]
+                                  "change_pct": float(t.get("priceChangePercent") or 0),
+                                  "quote_volume": float(t.get("quoteVolume") or 0)} for t in tickers}
+        if not rules:
+            return {}, everyone
         premium = {p["symbol"]: p for p in self.api.premium_index()}
         intervals = self.intervals()
-        allowed = settings.allowed_intervals
-        rows = []
-        for rank, t in enumerate(top, 1):
-            sym = t["symbol"]
-            p = premium.get(sym, {})
-            fr = float(p["lastFundingRate"]) if p.get("lastFundingRate") not in (None, "") else None
-            interval = intervals.get(sym, 8)
-            try:
-                rsi = rsi_wilder([float(k[4]) for k in self.api.klines(sym, "5m", 200)])
-            except Exception as exc:
-                print(f"[scan] {sym} klines error: {exc}", flush=True)
-                rsi = None
-            pass_funding = fr is not None and fr <= settings.funding_max and interval in allowed
-            pass_rsi = rsi is not None and rsi >= settings.rsi_min
-            rows.append({
-                "symbol": sym, "rank": rank, "change_pct": float(t["priceChangePercent"]),
-                "price": float(t.get("lastPrice") or 0), "funding_rate": fr, "funding_interval_h": interval,
-                "next_funding_ms": int(p.get("nextFundingTime") or 0),
-                "rsi": round(rsi, 2) if rsi is not None else None,
-                "pass_funding": pass_funding, "pass_rsi": pass_rsi, "all_pass": pass_funding and pass_rsi,
-            })
-        return rows, everyone
+        rsi_cache: dict[tuple, float | None] = {}
+        oi_cache: dict[tuple, float | None] = {}
+
+        def rsi(sym, tf):
+            if (sym, tf) not in rsi_cache:
+                try:
+                    rsi_cache[(sym, tf)] = rsi_wilder([float(k[4]) for k in self.api.klines(sym, tf, 200)])
+                except Exception as exc:
+                    print(f"[scan] {sym} klines {tf} error: {exc}", flush=True)
+                    rsi_cache[(sym, tf)] = None
+            return rsi_cache[(sym, tf)]
+
+        def oi_change(sym, window):
+            if (sym, window) not in oi_cache:
+                steps = OI_WINDOWS[window] // 5
+                try:
+                    hist = self.api.open_interest_hist(sym, OI_PERIOD, steps + 1)
+                    vals = [float(h["sumOpenInterest"]) for h in hist]
+                    oi_cache[(sym, window)] = ((vals[-1] / vals[0] - 1) * 100
+                                               if len(vals) >= steps + 1 and vals[0] > 0 else None)
+                except Exception as exc:
+                    print(f"[scan] {sym} OI error: {exc}", flush=True)
+                    oi_cache[(sym, window)] = None
+            return oi_cache[(sym, window)]
+
+        out: dict[int, list[dict]] = {}
+        for rule in rules:
+            u, f, r, o = rule["universe"], rule["funding"], rule["rsi"], rule["oi"]
+            pool = [t for t in tickers if float(t.get("quoteVolume") or 0) >= (u.get("min_volume") or 0)]
+            if u["sort"] == "volume":
+                pool.sort(key=lambda t: float(t.get("quoteVolume") or 0), reverse=True)
+            else:
+                pool.sort(key=lambda t: float(t.get("priceChangePercent") or 0), reverse=(u["sort"] == "gainers"))
+            rows = []
+            for rank, t in enumerate(pool[: u["top_n"]], 1):
+                sym = t["symbol"]
+                p = premium.get(sym, {})
+                fr = float(p["lastFundingRate"]) if p.get("lastFundingRate") not in (None, "") else None
+                interval = intervals.get(sym, 8)
+                checks = {}
+                row = {
+                    "symbol": sym, "rank": rank, "change_pct": float(t.get("priceChangePercent") or 0),
+                    "price": float(t.get("lastPrice") or 0), "quote_volume": float(t.get("quoteVolume") or 0),
+                    "funding_rate": fr, "funding_interval_h": interval,
+                    "next_funding_ms": int(p.get("nextFundingTime") or 0),
+                    "rsi": None, "rsi_tf": r["tf"] if r["on"] else None,
+                    "oi_change": None, "oi_window": o["window"] if o["on"] else None,
+                }
+                if f["on"]:
+                    checks["funding"] = (fr is not None and _cmp(fr * 100, f["op"], f["value"])
+                                         and (not f["intervals"] or interval in f["intervals"]))
+                if r["on"]:
+                    v = rsi(sym, r["tf"])
+                    row["rsi"] = round(v, 2) if v is not None else None
+                    checks["rsi"] = _cmp(v, r["op"], r["value"])
+                if o["on"]:
+                    v = oi_change(sym, o["window"])
+                    row["oi_change"] = round(v, 2) if v is not None else None
+                    checks["oi"] = _cmp(v, o["op"], o["value"])
+                row["checks"] = checks
+                row["all_pass"] = bool(checks) and all(checks.values())
+                rows.append(row)
+            out[rule["id"]] = rows
+        return out, everyone
