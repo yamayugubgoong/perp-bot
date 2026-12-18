@@ -47,7 +47,7 @@ def _funding(r: dict) -> str:
 
 
 def _mark(ok: bool | None) -> str:
-    return "" if ok is None else (" ✓" if ok else " ✗")
+    return "" if ok is None else (" ✅" if ok else " ✗")
 
 
 class Bot:
