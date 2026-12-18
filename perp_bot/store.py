@@ -17,17 +17,18 @@ CREATE TABLE IF NOT EXISTS hits (
   symbol         TEXT NOT NULL,
   active         INTEGER NOT NULL DEFAULT 0,   -- passing right now (after exit confirmation)
   misses         INTEGER NOT NULL DEFAULT 0,   -- scans in a row without passing while active
-  alert_msg_id   INTEGER,                      -- message to reply to when it drops out
+  alert_msg_id   INTEGER,                      -- (old, single chat) replaced by alert_msgs
   alert_price    REAL,
   alert_at       REAL,                         -- unix time of the last alert sent
   entered_at     REAL,
+  alert_msgs     TEXT,                         -- {"chat id": message id} to reply to when it drops out
   PRIMARY KEY (rule_id, symbol)
 );
 CREATE TABLE IF NOT EXISTS mutes (symbol TEXT PRIMARY KEY, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 """
 
-HIT_FIELDS = ("rule_id", "symbol", "active", "misses", "alert_msg_id", "alert_price", "alert_at", "entered_at")
+HIT_FIELDS = ("rule_id", "symbol", "active", "misses", "alert_msgs", "alert_price", "alert_at", "entered_at")
 
 
 class Store:
@@ -39,6 +40,9 @@ class Store:
         self.lock = threading.RLock()
         with self.lock:
             self.db.executescript(SCHEMA)
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(hits)")}
+            if "alert_msgs" not in cols:  # database from the single-chat version
+                self.db.execute("ALTER TABLE hits ADD COLUMN alert_msgs TEXT")
             self.db.commit()
 
     # ---- rules ----
@@ -85,22 +89,29 @@ class Store:
             return cur.rowcount > 0
 
     # ---- per-rule coin state ----
+    @staticmethod
+    def _hit(r) -> dict:
+        h = {k: r[k] for k in HIT_FIELDS}
+        h["alert_msgs"] = json.loads(r["alert_msgs"]) if r["alert_msgs"] else {}
+        return h
+
     def hit(self, rule_id: int, symbol: str) -> dict:
         with self.lock:
             r = self.db.execute("SELECT * FROM hits WHERE rule_id = ? AND symbol = ?", (rule_id, symbol)).fetchone()
-        return dict(r) if r else {"rule_id": rule_id, "symbol": symbol, "active": 0, "misses": 0,
-                                  "alert_msg_id": None, "alert_price": None, "alert_at": None, "entered_at": None}
+        return self._hit(r) if r else {"rule_id": rule_id, "symbol": symbol, "active": 0, "misses": 0,
+                                       "alert_msgs": {}, "alert_price": None, "alert_at": None, "entered_at": None}
 
     def save_hit(self, h: dict) -> None:
+        row = {**h, "alert_msgs": json.dumps(h["alert_msgs"]) if h["alert_msgs"] else None}
         with self.lock:
             self.db.execute(
                 f"INSERT OR REPLACE INTO hits ({', '.join(HIT_FIELDS)}) VALUES ({', '.join('?' * len(HIT_FIELDS))})",
-                tuple(h[k] for k in HIT_FIELDS))
+                tuple(row[k] for k in HIT_FIELDS))
             self.db.commit()
 
     def active_hits(self, rule_id: int) -> list[dict]:
         with self.lock:
-            return [dict(r) for r in self.db.execute(
+            return [self._hit(r) for r in self.db.execute(
                 "SELECT * FROM hits WHERE rule_id = ? AND active = 1 ORDER BY symbol", (rule_id,))]
 
     def drop_hits_except(self, rule_ids: list[int]) -> None:

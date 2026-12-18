@@ -16,7 +16,7 @@ from .telegram import Telegram
 
 def scan_once() -> None:
     store = Store(settings.db_path)
-    Bot(None, store, settings.telegram_chat_id).seed()
+    Bot(None, store, settings.chat_ids).seed()
     rules = store.rules(enabled_only=True)
     results, _ = Screener().scan(rules)
     for rule in rules:
@@ -72,7 +72,7 @@ def main() -> None:
     tg = Telegram(settings.telegram_bot_token)
     store = Store(settings.db_path)
     stop, wake = threading.Event(), threading.Event()
-    bot = Bot(tg, store, settings.telegram_chat_id, on_rules_changed=wake.set)
+    bot = Bot(tg, store, settings.chat_ids, on_rules_changed=wake.set)
     bot.seed()
     tg.set_commands(COMMANDS)
     if settings.api_token:
@@ -81,9 +81,9 @@ def main() -> None:
         api.serve(store, settings.api_token, settings.api_port, wake.set)
         print(f"[perp-bot] API on :{settings.api_port} (private Docker network only)", flush=True)
     threads = [threading.Thread(target=telegram_loop, args=(bot, tg, store, stop), daemon=True)]
-    if settings.telegram_chat_id:
+    if settings.chat_ids:
         threads.append(threading.Thread(target=scanner_loop, args=(bot, store, Screener(), stop, wake), daemon=True))
-        print(f"[perp-bot] scanning every {settings.scan_seconds}s; alerts → chat {settings.telegram_chat_id}", flush=True)
+        print(f"[perp-bot] scanning every {settings.scan_seconds}s; alerts → chats {', '.join(settings.chat_ids)}", flush=True)
     else:
         print("[perp-bot] TELEGRAM_CHAT_ID not set — send /start to the bot to get it; scanner is off", flush=True)
     for t in threads:

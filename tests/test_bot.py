@@ -307,3 +307,56 @@ def test_api():
     assert call("GET", "/api/status")[0] == 200
     assert len(changes) == 3
     srv.shutdown()
+
+
+def test_several_chats():
+    tg, clock = FakeTG(), Clock()
+    store = Store(":memory:")
+    rid = store.add_rule(BASE_RULE)
+    bot = Bot(tg, store, ["1001", "2002"], clock)
+    scan(bot, rid, [row("AAAUSDT")])
+    assert [m["chat"] for m in tg.sent] == ["1001", "2002"]
+    ids = {m["chat"]: m["id"] for m in tg.sent}
+    # the second person can use commands; the answer goes to them only
+    cmd(bot, "/rules", chat="2002")
+    assert tg.sent[-1]["chat"] == "2002" and "#1 Squeeze" in tg.sent[-1]["text"]
+    # drop-out replies under each chat's own alert
+    for _ in range(2):
+        clock.t += 60
+        scan(bot, rid, [])
+    exits = tg.sent[-2:]
+    assert {(m["chat"], m["reply_to"]) for m in exits} == {("1001", ids["1001"]), ("2002", ids["2002"])}
+    # a mute pressed by one person mutes the coin for everyone
+    clock.t += 3600
+    scan(bot, rid, [row("BBBUSDT")])
+    bot.handle({"callback_query": {"id": "q", "data": "mute:BBBUSDT:4",
+                                   "message": {"message_id": tg.sent[-1]["id"], "chat": {"id": 2002}}}})
+    assert "ทุกคน" in tg.answers[-1] and store.muted_until("BBBUSDT", clock.t)
+    # strangers still get nothing but their id
+    cmd(bot, "/status", chat="3003")
+    assert all(m["chat"] in ("1001", "2002") for m in tg.sent)
+
+
+def test_chat_ids_parsing(monkeypatch):
+    from perp_bot.config import Settings
+    s = Settings(telegram_chat_id="6750096759, 8801811503 ,6750096759 -100123")
+    assert s.chat_ids == ["6750096759", "8801811503", "-100123"]
+    assert Settings(telegram_chat_id="").chat_ids == []
+
+
+def test_old_single_chat_database_upgrades(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.executescript("""CREATE TABLE hits (rule_id INTEGER NOT NULL, symbol TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0,
+      misses INTEGER NOT NULL DEFAULT 0, alert_msg_id INTEGER, alert_price REAL, alert_at REAL, entered_at REAL,
+      PRIMARY KEY (rule_id, symbol));
+      INSERT INTO hits VALUES (1, 'AAAUSDT', 1, 0, 55, 1.0, 1.0, 1.0);""")
+    con.commit()
+    con.close()
+    store = Store(str(db))
+    h = store.hit(1, "AAAUSDT")
+    assert h["active"] == 1 and h["alert_msgs"] == {}
+    h["alert_msgs"] = {"1001": 7}
+    store.save_hit(h)
+    assert store.hit(1, "AAAUSDT")["alert_msgs"] == {"1001": 7}

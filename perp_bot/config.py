@@ -1,5 +1,6 @@
 """Settings from environment variables (.env via docker compose)."""
 import os
+import re
 from dataclasses import dataclass
 
 
@@ -16,7 +17,8 @@ def _float(name: str, default: float) -> float:
 @dataclass(frozen=True)
 class Settings:
     telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    # the only chat the bot talks to and takes button presses / commands from
+    # chats the bot sends alerts to and takes button presses / commands from — one id, or several
+    # separated by commas (private chats and/or groups), e.g. TELEGRAM_CHAT_ID=6750096759,8801811503
     telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
     scan_seconds: int = _int("SCAN_SECONDS", 60)
@@ -38,6 +40,14 @@ class Settings:
 
     tz: str = os.getenv("TZ", "Asia/Bangkok")
     db_path: str = os.getenv("DB_PATH", "/data/perp-bot.db")
+
+    @property
+    def chat_ids(self) -> list[str]:
+        out = []
+        for x in re.split(r"[,\s]+", self.telegram_chat_id):
+            if x and x not in out:
+                out.append(x)
+        return out
 
     @property
     def allowed_intervals(self) -> set[int]:

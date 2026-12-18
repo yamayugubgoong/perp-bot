@@ -51,8 +51,11 @@ def _mark(ok: bool | None) -> str:
 
 
 class Bot:
-    def __init__(self, tg, store, chat_id: str, clock=time.time, on_rules_changed=None):
-        self.tg, self.store, self.chat_id, self.clock = tg, store, str(chat_id), clock
+    def __init__(self, tg, store, chat_ids, clock=time.time, on_rules_changed=None):
+        # one chat id or a list: alerts go to each, and each may use commands and buttons
+        ids = [chat_ids] if isinstance(chat_ids, (str, int)) else list(chat_ids)
+        self.chat_ids = [str(c) for c in ids if str(c)]
+        self.tg, self.store, self.clock = tg, store, clock
         self.on_rules_changed = on_rules_changed or (lambda: None)
         self.tz = ZoneInfo(settings.tz)
 
@@ -135,13 +138,17 @@ class Bot:
                 h = self.store.hit(rule["id"], sym)
                 h["misses"] = 0
                 if not h["active"]:
-                    h["active"], h["entered_at"], h["alert_msg_id"] = 1, now, None
+                    h["active"], h["entered_at"], h["alert_msgs"] = 1, now, {}
                 muted = self.store.muted_until(sym, now)
                 cooling = h["alert_at"] and now - h["alert_at"] < settings.realert_cooldown_min * 60
-                if h["alert_msg_id"] is None and not muted and not cooling:
-                    msg_id = self.tg.send(self.chat_id, self.alert_text(rule, r), self.mute_buttons(sym))
-                    if msg_id:
-                        h["alert_msg_id"], h["alert_price"], h["alert_at"] = msg_id, r["price"], now
+                if not h["alert_msgs"] and not muted and not cooling:
+                    text, buttons = self.alert_text(rule, r), self.mute_buttons(sym)
+                    for chat in self.chat_ids:
+                        msg_id = self.tg.send(chat, text, buttons)
+                        if msg_id:
+                            h["alert_msgs"][chat] = msg_id
+                    if h["alert_msgs"]:  # retried next scan if no chat could be reached
+                        h["alert_price"], h["alert_at"] = r["price"], now
                         alerted.append((rule["id"], sym))
                 self.store.save_hit(h)
 
@@ -150,15 +157,15 @@ class Bot:
                     continue
                 h["misses"] += 1
                 if h["misses"] >= settings.exit_confirm_scans:
-                    if h["alert_msg_id"] and not self.store.muted_until(h["symbol"], now):
+                    if h["alert_msgs"] and not self.store.muted_until(h["symbol"], now):
                         t = everyone.get(h["symbol"], {})
-                        self.tg.send(self.chat_id,
-                                     self.exit_text(rule, h, by_symbol.get(h["symbol"]), t.get("price"),
-                                                    t.get("change_pct")),
-                                     [[{"text": "เปิดใน Binance ↗", "url": binance_url(h["symbol"])}]],
-                                     reply_to=h["alert_msg_id"])
+                        text = self.exit_text(rule, h, by_symbol.get(h["symbol"]), t.get("price"), t.get("change_pct"))
+                        buttons = [[{"text": "เปิดใน Binance ↗", "url": binance_url(h["symbol"])}]]
+                        for chat, msg_id in h["alert_msgs"].items():
+                            if chat in self.chat_ids:  # a chat removed from TELEGRAM_CHAT_ID gets nothing
+                                self.tg.send(chat, text, buttons, reply_to=msg_id)
                         exited.append((rule["id"], h["symbol"]))
-                    h["active"], h["misses"], h["alert_msg_id"], h["entered_at"] = 0, 0, None, None
+                    h["active"], h["misses"], h["alert_msgs"], h["entered_at"] = 0, 0, {}, None
                 self.store.save_hit(h)
 
         self.store.put("last_scan", {"at": now, "results": {str(k): v for k, v in results.items()}})
@@ -173,7 +180,7 @@ class Bot:
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
             return
-        if chat != self.chat_id:
+        if chat not in self.chat_ids:
             # strangers learn only their own chat id (handy for setup) — nothing else
             if text.split()[0].split("@")[0] == "/start":
                 self.tg.send(chat, f"chat id ของห้องนี้คือ <code>{esc(chat)}</code>\n"
@@ -182,7 +189,7 @@ class Bot:
         cmd, _, rest = text.partition(" ")
         cmd, rest = cmd.split("@")[0].lower(), rest.strip()
         args = rest.split()
-        send = lambda t, b=None: self.tg.send(self.chat_id, t, b)  # noqa: E731
+        send = lambda t, b=None: self.tg.send(chat, t, b)  # noqa: E731 — answer in the chat that asked
         try:
             if cmd in ("/start", "/help"):
                 send(self.help_text())
@@ -241,7 +248,7 @@ class Bot:
     def _callback(self, q: dict) -> None:
         msg = q.get("message") or {}
         chat = str((msg.get("chat") or {}).get("id", ""))
-        if chat != self.chat_id:
+        if chat not in self.chat_ids:
             self.tg.answer_callback(q["id"], "ไม่มีสิทธิ์")
             return
         parts = (q.get("data") or "").split(":")
@@ -251,7 +258,7 @@ class Bot:
             until = now + hours * 3600
             self.store.mute(sym, until)
             self.tg.edit_buttons(chat, msg["message_id"], self.muted_buttons(sym, until))
-            self.tg.answer_callback(q["id"], f"เงียบ {sym} {hours} ชม. (ถึง {self._when(until)})")
+            self.tg.answer_callback(q["id"], f"เงียบ {sym} {hours} ชม. (ถึง {self._when(until)}) · เงียบให้ทุกคน")
         elif parts[0] == "unmute" and len(parts) == 2:
             sym = parts[1]
             self.store.mute(sym, None)
