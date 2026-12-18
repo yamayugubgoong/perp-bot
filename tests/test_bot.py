@@ -73,7 +73,7 @@ def test_alert_then_exit_after_two_misses():
     r = scan(bot, rid, [row("AAAUSDT")], {"AAAUSDT": {"price": 1.0, "change_pct": 40}})
     assert r["alerted"] == [(rid, "AAAUSDT")]
     a = tg.sent[0]
-    for bit in ("AAAUSDT", "Squeeze", "+40.0%", "Top gainer #1", "vol 25M", "-0.700% / 4h</b> ✓", "RSI14 (5m) <b>93.0</b> ✓"):
+    for bit in ("AAAUSDT", "Squeeze", "+40.0%", "Top gainer #1", "vol 25M", "-0.700% / 4h</b> ✅", "RSI14 (5m) <b>93.0</b> ✅"):
         assert bit in a["text"], bit
     assert a["buttons"][0][0]["url"] == "https://www.binance.com/en/futures/AAAUSDT"
     assert [b["callback_data"] for b in a["buttons"][1]] == ["mute:AAAUSDT:1", "mute:AAAUSDT:4", "mute:AAAUSDT:24"]
@@ -191,10 +191,74 @@ def test_strangers_are_ignored():
 
 def test_status_text():
     bot, tg, clock, rid = make()
-    scan(bot, rid, [row("AAAUSDT"), row("BBBUSDT", rank=2, fund=0.0001, interval=8, rsi=60)])
+    bot.mcaps = FakeCaps({"AAAUSDT": 1.234e9})
+    scan(bot, rid, [row("AAAUSDT"), row("BBBUSDT", rank=2, fund=0.0001, interval=8, rsi=60, price=0.01234)])
     cmd(bot, "/status")
     t = tg.sent[-1]["text"]
-    assert "#1 Squeeze</b> · ผ่าน 1/2" in t and "✅ <b>AAAUSDT" in t and "+0.010% / 8h ✗" in t and "RSI 60 ✗" in t
+    pad = "\u00a0" * 6
+    assert t.startswith("<b>#1 Squeeze</b> · ผ่าน 1/2")
+    assert "✅ <b>AAAUSDT</b> · MC $1.23B\n" + pad + "+40.0%\n" + pad + "fund -0.700% / 4h ✅\n" + pad + "RSI 5m 93 ✅\n" + pad + "ราคา 1.0000" in t
+    assert "▫️ <b>BBBUSDT</b> · MC –\n" + pad + "+40.0%\n" + pad + "fund +0.010% / 8h ✗\n" + pad + "RSI 5m 60 ✗\n" + pad + "ราคา 0.01234" in t
+
+
+def test_status_one_message_per_rule():
+    bot, tg, clock, rid = make()
+    rid2 = bot.store.add_rule({**BASE_RULE, "name": "Second"})
+    bot.on_scan({rid: [row("AAAUSDT")], rid2: [row("BBBUSDT")]}, {}, bot.store.rules(enabled_only=True))
+    n = len(tg.sent)
+    cmd(bot, "/status")
+    assert len(tg.sent) == n + 2 and "Second" in tg.sent[-1]["text"] and "MC" not in tg.sent[-1]["text"]
+
+
+class FakeCaps:
+    def __init__(self, caps):
+        self.caps = caps
+
+    def get(self, symbols):
+        return {s: self.caps.get(s) for s in symbols}
+
+
+def test_marketcap_lookup():
+    from perp_bot.marketcap import MarketCaps, base_asset, fmt_cap
+    assert [base_asset(s) for s in ("EGLDUSDT", "1000PEPEUSDT", "1000000MOGUSDT", "1MBABYDOGEUSDT", "BTCUSDC")] == \
+        ["egld", "pepe", "mog", "babydoge", "btc"]
+    assert (fmt_cap(1.234e9), fmt_cap(456.7e6), fmt_cap(89_000), fmt_cap(None), fmt_cap(2.1e12)) == \
+        ("$1.23B", "$457M", "$89.00K", "–", "$2.10T")
+
+    class Resp:
+        def __init__(self, data, ok=True):
+            self.data, self.ok = data, ok
+
+        def raise_for_status(self):
+            if not self.ok:
+                raise RuntimeError("429")
+
+        def json(self):
+            return self.data
+
+    class Session:
+        def __init__(self):
+            self.calls, self.fail = [], False
+
+        def get(self, url, headers=None, timeout=None, params=None):
+            self.calls.append(params["symbols"])
+            if self.fail:
+                return Resp(None, ok=False)
+            return Resp([{"symbol": "egld", "market_cap": 70e6}, {"symbol": "egld", "market_cap": 5e3},
+                         {"symbol": "pepe", "market_cap": 4e9}])
+
+    clock = Clock()
+    sess = Session()
+    mc = MarketCaps(session=sess, clock=clock)
+    assert mc.get(["EGLDUSDT", "1000PEPEUSDT", "ZZZUSDT"]) == {"EGLDUSDT": 70e6, "1000PEPEUSDT": 4e9, "ZZZUSDT": None}
+    assert sess.calls == ["egld,pepe,zzz"]
+    mc.get(["EGLDUSDT"])
+    assert len(sess.calls) == 1  # cached
+    clock.t += 16 * 60
+    sess.fail = True
+    assert mc.get(["EGLDUSDT"]) == {"EGLDUSDT": 70e6}  # keeps the old value when CoinGecko fails
+    mc.get(["PEPEUSDT"])
+    assert len(sess.calls) == 2  # backing off after a failure
 
 
 def test_normalize_rejects_bad_values():

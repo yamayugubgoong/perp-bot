@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from . import rules as R
 from .config import settings
+from .marketcap import fmt_cap
 from .telegram import esc
 
 COMMANDS = [
@@ -51,11 +52,12 @@ def _mark(ok: bool | None) -> str:
 
 
 class Bot:
-    def __init__(self, tg, store, chat_ids, clock=time.time, on_rules_changed=None):
+    def __init__(self, tg, store, chat_ids, clock=time.time, on_rules_changed=None, mcaps=None):
         # one chat id or a list: alerts go to each, and each may use commands and buttons
         ids = [chat_ids] if isinstance(chat_ids, (str, int)) else list(chat_ids)
         self.chat_ids = [str(c) for c in ids if str(c)]
         self.tg, self.store, self.clock = tg, store, clock
+        self.mcaps = mcaps  # MarketCaps or None (then market cap is left out)
         self.on_rules_changed = on_rules_changed or (lambda: None)
         self.tz = ZoneInfo(settings.tz)
 
@@ -98,8 +100,10 @@ class Bot:
 
     def alert_text(self, rule: dict, r: dict) -> str:
         u = rule["universe"]
+        cap = self._caps([r["symbol"]]).get(r["symbol"]) if self.mcaps else None
+        mc = f" · MC {fmt_cap(cap)}" if self.mcaps else ""
         return "\n".join([
-            f"⚡ <b>{esc(r['symbol'])}</b> เข้าเงื่อนไข · <i>{esc(rule['name'])}</i>",
+            f"⚡ <b>{esc(r['symbol'])}</b>{mc} เข้าเงื่อนไข · <i>{esc(rule['name'])}</i>",
             f"ราคา <b>{_price(r['price'])}</b> · 24h <b>{_pct(r['change_pct'])}</b> "
             f"({R.SORTS[u['sort']]} #{r['rank']}) · vol {R.fmt_volume(r.get('quote_volume') or 0)}",
             *self.metric_lines(rule, r),
@@ -194,7 +198,8 @@ class Bot:
             if cmd in ("/start", "/help"):
                 send(self.help_text())
             elif cmd == "/status":
-                send(self.status_text())
+                for m in self.status_messages():
+                    send(m)
             elif cmd == "/rules":
                 send(*self.rules_message())
             elif cmd == "/muted":
@@ -310,33 +315,58 @@ class Bot:
                      "callback_data": f"toggle:{r['id']}"}] for r in rules]
         return text, buttons
 
-    def status_text(self) -> str:
+    def _caps(self, symbols: list[str]) -> dict[str, float | None]:
+        return self.mcaps.get(symbols) if self.mcaps else {}
+
+    def coin_block(self, r: dict, cap: float | None) -> str:
+        """One coin in /status:
+        ▫️ BLESSUSDT · MC $123M
+              +44.7%
+              fund +0.005% / 4h ✅
+              RSI 48 ✗
+              ราคา 0.0123
+        """
+        pad = "\u00a0" * 6  # Telegram keeps non-breaking spaces at the start of a line
+        c = r.get("checks", {})
+        head = f"{'✅' if r['all_pass'] else '▫️'} <b>{esc(r['symbol'])}</b>"
+        if self.mcaps:
+            head += f" · MC {fmt_cap(cap)}"
+        lines = [head, f"{pad}{_pct(r['change_pct'])}"]
+        if "funding" in c:
+            lines.append(f"{pad}fund {_funding(r)}{_mark(c['funding'])}")
+        if "rsi" in c:
+            v = f"{r['rsi']:.0f}" if r.get("rsi") is not None else "–"
+            lines.append(f"{pad}RSI{' ' + r['rsi_tf'] if r.get('rsi_tf') else ''} {v}{_mark(c['rsi'])}")
+        if "oi" in c:
+            lines.append(f"{pad}OI{' ' + r['oi_window'] if r.get('oi_window') else ''} {_pct(r.get('oi_change'), 2)}{_mark(c['oi'])}")
+        lines.append(f"{pad}ราคา {_price(r.get('price'))}")
+        return "\n".join(lines)
+
+    def status_messages(self) -> list[str]:
+        """/status — one message per enabled rule set (keeps each under Telegram's length limit)."""
         last = self.store.get("last_scan")
         rules = self.store.rules(enabled_only=True)
         if not rules:
-            return "ไม่มีชุดที่เปิดอยู่ เปิดได้ที่ /rules"
+            return ["ไม่มีชุดที่เปิดอยู่ เปิดได้ที่ /rules"]
         if not last:
-            return "ยังไม่มีผลสแกน รอสักครู่นะ"
-        out = [f"สแกนล่าสุด {self._when(last['at'])}"]
+            return ["ยังไม่มีผลสแกน รอสักครู่นะ"]
+        all_rows = [r for rows in last["results"].values() for r in rows]
+        caps = self._caps(sorted({r["symbol"] for r in all_rows}))
+        msgs = []
         for rule in rules:
+            head = f"<b>#{rule['id']} {esc(rule['name'])}</b>"
             rows = last["results"].get(str(rule["id"]))
             if rows is None:
-                out.append(f"\n<b>#{rule['id']} {esc(rule['name'])}</b>\nรอรอบสแกนถัดไป")
+                msgs.append(f"{head}\nรอรอบสแกนถัดไป")
                 continue
-            hits = [r for r in rows if r["all_pass"]]
-            out.append(f"\n<b>#{rule['id']} {esc(rule['name'])}</b> · ผ่าน {len(hits)}/{len(rows)}")
-            for r in rows:
-                c = r.get("checks", {})
-                bits = []
-                if "funding" in c:
-                    bits.append(f"fund {_funding(r)}{_mark(c['funding'])}")
-                if "rsi" in c:
-                    bits.append(f"RSI {r['rsi']:.0f}{_mark(c['rsi'])}" if r.get("rsi") is not None else "RSI –")
-                if "oi" in c:
-                    bits.append(f"OI {_pct(r.get('oi_change'))}{_mark(c['oi'])}")
-                out.append(f"{'✅' if r['all_pass'] else '▫️'} <b>{esc(r['symbol'])}</b> {_pct(r['change_pct'])} · "
-                           + " · ".join(bits))
-        return "\n".join(out)
+            hits = sum(1 for r in rows if r["all_pass"])
+            out = [f"{head} · ผ่าน {hits}/{len(rows)} · สแกน {self._when(last['at'])}"]
+            out += [self.coin_block(r, caps.get(r["symbol"])) for r in rows]
+            msgs.append("\n\n".join(out))
+        return msgs
+
+    def status_text(self) -> str:
+        return "\n\n".join(self.status_messages())
 
     def muted_text(self) -> str:
         rows = self.store.muted(self.clock())

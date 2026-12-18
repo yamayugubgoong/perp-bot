@@ -10,6 +10,7 @@ from . import api
 from .binance import Screener
 from .bot import COMMANDS, Bot
 from .config import settings
+from .marketcap import MarketCaps
 from .store import Store
 from .telegram import Telegram
 
@@ -72,7 +73,8 @@ def main() -> None:
     tg = Telegram(settings.telegram_bot_token)
     store = Store(settings.db_path)
     stop, wake = threading.Event(), threading.Event()
-    bot = Bot(tg, store, settings.chat_ids, on_rules_changed=wake.set)
+    mcaps = MarketCaps(settings.coingecko_api_key) if settings.show_market_cap else None
+    bot = Bot(tg, store, settings.chat_ids, on_rules_changed=wake.set, mcaps=mcaps)
     bot.seed()
     tg.set_commands(COMMANDS)
     if settings.api_token:

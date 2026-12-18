@@ -38,6 +38,10 @@ class Settings:
     api_token: str = os.getenv("API_TOKEN", "").strip()
     api_port: int = _int("API_PORT", 8080)
 
+    # optional CoinGecko demo key (free) for market cap; works without one at a lower rate limit
+    coingecko_api_key: str = os.getenv("COINGECKO_API_KEY", "").strip()
+    show_market_cap: bool = os.getenv("SHOW_MARKET_CAP", "1").strip() != "0"
+
     tz: str = os.getenv("TZ", "Asia/Bangkok")
     db_path: str = os.getenv("DB_PATH", "/data/perp-bot.db")
 
